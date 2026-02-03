@@ -1,0 +1,468 @@
+import React, { useState, useEffect, useMemo } from 'react';
+import { LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, Legend, ResponsiveContainer, Cell } from 'recharts';
+import { Calculator, Calendar, Users, TrendingUp, Settings, Info, Save } from 'lucide-react';
+
+export default function App() {
+  // --- State Definitions ---
+
+  // ① & ② & ③: 会員情報とゲスト設定
+  // 変更点: visitDays (8月来店日数) を追加
+  const [baseMembers, setBaseMembers] = useState(200);
+  const [segments, setSegments] = useState({
+    A: { name: 'A: 軽井沢別荘保有', count: 30, visitDays: 5, guestsPerMember: 4 },
+    B: { name: 'B: 軽井沢在住', count: 20, visitDays: 10, guestsPerMember: 2 },
+    C: { name: 'C: 東京在住', count: 120, visitDays: 2, guestsPerMember: 1 },
+    D: { name: 'D: 海外在住', count: 30, visitDays: 0, guestsPerMember: 0.5 },
+  });
+
+  // ④: 8月のベース客数 (アンカーとなる数字)
+  // 変更点: 計算結果(calculatedAugustVisitors)を直接使用するため、手入力用のstateは削除（もしくは使用しない）しますが、
+  // UIの一貫性のため変数は残さず、直接計算値を使用します。
+
+  // ⑤: 月別ウェイト (年間を100%とした場合の各月の構成比)
+  // 初期値: 各月10%ベース (合計120%になるが、ユーザー調整用として設定)
+  const [seasonalIndices, setSeasonalIndices] = useState(
+    Array(12).fill(10.0)
+  );
+
+  // ⑦: 日別予測用の期間
+  const [dateRange, setDateRange] = useState({
+    start: '2028-04-25',
+    end: '2028-07-20'
+  });
+
+  // 新規追加: 日別の調整率（キー:日付文字列, 値:パーセンテージ）
+  const [dailyAdjustments, setDailyAdjustments] = useState({});
+
+  // --- Calculations ---
+
+  // 会員数合計チェック
+  const currentTotalMembers = Object.values(segments).reduce((sum, seg) => sum + seg.count, 0);
+
+  // 変更点: 積み上げ計算による8月総客数（自動反映用）
+  // ロジック: 会員数 × 来店日数 × (1(本人) + 同伴者数)
+  const calculatedAugustVisitors = useMemo(() => {
+    return Object.values(segments).reduce((sum, seg) => {
+      // (会員数 * 来店日数) * (本人1 + ゲスト数)
+      // 例: 1人あたり2回きて、毎回1人連れてくる(計2名)なら、1 * 2 * 2 = 4人カウント
+      return sum + (seg.count * seg.visitDays * (1 + seg.guestsPerMember));
+    }, 0);
+  }, [segments]);
+
+  // ウェイトの合計チェック
+  // 小数点計算の誤差対策のため、一度10倍してから合計するなど配慮してもよいが、表示用なので簡易計算
+  const totalIndex = seasonalIndices.reduce((sum, val) => sum + val, 0);
+
+  // ⑥: 年間客数予測
+  // 変更点: augustVisitors(state) ではなく calculatedAugustVisitors(計算値) を使用
+  const augustIndex = seasonalIndices[7];
+  const annualVisitors = useMemo(() => {
+    if (augustIndex === 0) return 0;
+    const ratio = augustIndex / totalIndex;
+    return Math.round(calculatedAugustVisitors / ratio);
+  }, [calculatedAugustVisitors, augustIndex, totalIndex]);
+
+  // 月別予測データ作成
+  const monthlyData = useMemo(() => {
+    return seasonalIndices.map((index, i) => {
+      // この月のシェア = (この月のウェイト / 合計ウェイト)
+      const share = index / totalIndex;
+      const visitors = Math.round(annualVisitors * share);
+      return {
+        month: i + 1,
+        monthName: `${i + 1}月`,
+        visitors: visitors,
+        index: index
+      };
+    });
+  }, [annualVisitors, seasonalIndices, totalIndex]);
+
+  // ⑦: 日別客数リスト生成
+  const dailyForecast = useMemo(() => {
+    const startDate = new Date(dateRange.start);
+    const endDate = new Date(dateRange.end);
+    const list = [];
+    
+    // 無限ループ防止
+    if (startDate > endDate) return [];
+
+    const curr = new Date(startDate);
+    
+    while (curr <= endDate) {
+      const monthIndex = curr.getMonth(); // 0-11
+      const monthData = monthlyData[monthIndex];
+      
+      // その月の1日あたりの平均客数
+      // 簡易的に30日で割る（より厳密にするならgetDateなどで日数を取得）
+      const daysInMonth = new Date(curr.getFullYear(), monthIndex + 1, 0).getDate();
+      const baseDaily = monthData.visitors / daysInMonth;
+
+      // 曜日補正 (土日を多くする簡易ロジック)
+      const dayOfWeek = curr.getDay(); // 0:Sun, 6:Sat
+      let multiplier = 1.0;
+      let dayType = '平日';
+      
+      if (dayOfWeek === 0) { multiplier = 1.5; dayType = '日曜'; }
+      else if (dayOfWeek === 6) { multiplier = 1.3; dayType = '土曜'; }
+      else if (dayOfWeek === 5) { multiplier = 1.1; dayType = '金曜'; } // 金曜も少し多く
+
+      // ランダムな揺らぎ (±10%)
+      const randomFactor = 0.9 + Math.random() * 0.2;
+
+      // 基本計算値
+      const rawVisitors = Math.round(baseDaily * multiplier * randomFactor);
+
+      // 日付キー生成
+      const dateKey = curr.toLocaleDateString('ja-JP', { year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'short' });
+      
+      // 調整率の適用 (デフォルト100%)
+      const adjustment = dailyAdjustments[dateKey] !== undefined ? dailyAdjustments[dateKey] : 100;
+      const finalVisitors = Math.round(rawVisitors * (adjustment / 100));
+
+      list.push({
+        date: dateKey,
+        visitors: finalVisitors,
+        rawVisitors: rawVisitors, // 調整前の値
+        adjustment: adjustment,
+        type: dayType
+      });
+
+      curr.setDate(curr.getDate() + 1);
+    }
+    return list;
+  }, [dateRange, monthlyData, dailyAdjustments]); // dailyAdjustmentsを依存配列に追加
+
+
+  // --- Event Handlers ---
+
+  const handleSegmentChange = (key, field, value) => {
+    setSegments(prev => ({
+      ...prev,
+      [key]: {
+        ...prev[key],
+        [field]: parseFloat(value) || 0
+      }
+    }));
+  };
+
+  const handleSeasonalChange = (index, value) => {
+    const newIndices = [...seasonalIndices];
+    // 空文字入力などは0扱いにせず、入力途中を許容したいが、ここでは簡易的にparseFloat
+    const numVal = value === '' ? 0 : parseFloat(value);
+    newIndices[index] = isNaN(numVal) ? 0 : numVal;
+    setSeasonalIndices(newIndices);
+  };
+
+  // 新規追加: 日別調整ハンドラ
+  const handleDailyAdjustmentChange = (dateKey, value) => {
+    setDailyAdjustments(prev => ({
+      ...prev,
+      [dateKey]: value === '' ? '' : parseFloat(value)
+    }));
+  };
+
+  // 全体の会員数入力が変わった場合、比率でA-Dを再配分するロジックを入れるか、
+  // 単にバリデーションに使うか。ここでは「目標値」として扱い、アラートを出す形式にする。
+  
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-800 font-sans p-4 md:p-8">
+      <header className="max-w-7xl mx-auto mb-8 flex items-center justify-between">
+        <div>
+          <h1 className="text-2xl md:text-3xl font-bold text-indigo-900 flex items-center gap-2">
+            <TrendingUp className="w-8 h-8" />
+            会員制クラブ 来客数予測シミュレーター
+          </h1>
+          <p className="text-slate-500 mt-1">8月の積み上げ予測と月別ウェイトをベースに、年間動向と日別予測を算出します</p>
+        </div>
+        <div className="hidden md:block text-right">
+          <div className="text-sm text-slate-400">Today</div>
+          <div className="font-mono font-bold">{new Date().toLocaleDateString()}</div>
+        </div>
+      </header>
+
+      <main className="max-w-7xl mx-auto grid grid-cols-1 lg:grid-cols-12 gap-8">
+        
+        {/* --- LEFT COLUMN: INPUTS --- */}
+        <div className="lg:col-span-4 space-y-6">
+          
+          {/* Section 1: Member Configuration */}
+          <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+            <div className="bg-indigo-900 text-white p-4 flex items-center gap-2">
+              <Users className="w-5 h-5" />
+              <h2 className="font-bold">1. 会員・ゲスト設定</h2>
+            </div>
+            <div className="p-5 space-y-4">
+              <div className="flex justify-between items-center bg-slate-100 p-3 rounded-lg">
+                <label className="text-sm font-bold text-slate-700">全体会員数(目標/ベース)</label>
+                <input 
+                  type="number" 
+                  value={baseMembers}
+                  onChange={(e) => setBaseMembers(Number(e.target.value))}
+                  className="w-24 text-right border-slate-300 rounded-md focus:ring-indigo-500 focus:border-indigo-500"
+                />
+              </div>
+
+              <div className="space-y-3">
+                <div className="grid grid-cols-12 gap-2 text-xs font-bold text-slate-500 mb-1 px-1">
+                  <div className="col-span-4">区分</div>
+                  <div className="col-span-2 text-right">人数</div>
+                  {/* 変更点: 列追加 */}
+                  <div className="col-span-3 text-right text-indigo-700">8月来店<br/>日数</div>
+                  <div className="col-span-3 text-right">8月同伴<br/>(1回毎)</div>
+                </div>
+                {Object.entries(segments).map(([key, data]) => (
+                  <div key={key} className="grid grid-cols-12 gap-2 items-center">
+                    <div className="col-span-4 text-sm font-medium text-slate-700 truncate" title={data.name}>
+                      {data.name}
+                    </div>
+                    <div className="col-span-2">
+                      <input 
+                        type="number" 
+                        value={data.count}
+                        onChange={(e) => handleSegmentChange(key, 'count', e.target.value)}
+                        className="w-full text-right text-sm border-slate-300 rounded shadow-sm focus:ring-indigo-500 focus:border-indigo-500 px-1"
+                      />
+                    </div>
+                    {/* 変更点: 来店日数入力 */}
+                    <div className="col-span-3">
+                      <input 
+                        type="number" 
+                        value={data.visitDays}
+                        step="0.5"
+                        onChange={(e) => handleSegmentChange(key, 'visitDays', e.target.value)}
+                        className="w-full text-right text-sm border-indigo-200 bg-indigo-50/50 rounded shadow-sm focus:ring-indigo-500 focus:border-indigo-500 px-1 font-semibold text-indigo-700"
+                      />
+                    </div>
+                    <div className="col-span-3">
+                      <input 
+                        type="number" 
+                        value={data.guestsPerMember}
+                        step="0.1"
+                        onChange={(e) => handleSegmentChange(key, 'guestsPerMember', e.target.value)}
+                        className="w-full text-right text-sm border-slate-300 rounded shadow-sm focus:ring-indigo-500 focus:border-indigo-500 px-1"
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="mt-4 pt-3 border-t border-slate-100 text-xs flex justify-between items-center">
+                <span className={currentTotalMembers !== baseMembers ? "text-amber-600 font-bold" : "text-green-600 font-bold"}>
+                  会員合計: {currentTotalMembers}名
+                </span>
+                <span className="text-slate-500">
+                  ※来店日数×(1+同伴)で計算
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* Section 2: August Anchor & Seasonality */}
+          <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+            <div className="bg-indigo-800 text-white p-4 flex items-center gap-2">
+              <Settings className="w-5 h-5" />
+              <h2 className="font-bold">2. 基準値・月別ウェイト</h2>
+            </div>
+            <div className="p-5 space-y-6">
+              
+              {/* August Base Input (変更点: 自動反映/ReadOnly化) */}
+              <div>
+                <label className="block text-sm font-bold text-slate-700 mb-2">
+                  8月の合計来客数 (上記より自動計算)
+                </label>
+                <div className="flex items-center gap-2">
+                  <div className="relative flex-1">
+                    <input 
+                      type="text" 
+                      readOnly
+                      value={Math.round(calculatedAugustVisitors).toLocaleString()}
+                      className="w-full text-right text-lg font-bold border-indigo-300 rounded-md bg-slate-100 text-slate-600 py-2 shadow-inner pr-8"
+                    />
+                    <Calculator className="w-4 h-4 text-slate-400 absolute right-3 top-3" />
+                  </div>
+                  <span className="text-slate-600 font-medium">人</span>
+                </div>
+                <p className="text-xs text-slate-500 mt-1">
+                  ※会員数 × 来店日数 × (本人+同伴) の積み上げ値が自動反映されます。
+                </p>
+              </div>
+
+              {/* Seasonality Grid */}
+              <div>
+                <div className="flex justify-between items-end mb-2">
+                  <label className="block text-sm font-bold text-slate-700">月別ウェイト (%)</label>
+                  <span className={`text-xs font-mono ${Math.abs(totalIndex - 100) > 0.1 ? 'text-amber-600 font-bold' : 'text-green-600'}`}>
+                    合計: {totalIndex.toFixed(1)}%
+                  </span>
+                </div>
+                <div className="grid grid-cols-4 gap-2">
+                  {seasonalIndices.map((val, i) => (
+                    <div key={i} className={`relative rounded-md border ${i === 7 ? 'border-indigo-500 bg-indigo-50 ring-1 ring-indigo-200' : 'border-slate-200'}`}>
+                      <span className="absolute top-1 left-2 text-[10px] text-slate-400">{i + 1}月</span>
+                      <input 
+                        type="number"
+                        step="0.1"
+                        value={val}
+                        onChange={(e) => handleSeasonalChange(i, e.target.value)}
+                        className="w-full text-right text-sm border-none bg-transparent rounded-md focus:ring-0 pt-5 pb-1 px-2 font-medium"
+                      />
+                    </div>
+                  ))}
+                </div>
+                <p className="text-xs text-slate-400 mt-2 text-right">
+                  ※年間を100%とした場合の構成比
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* --- RIGHT COLUMN: OUTPUTS --- */}
+        <div className="lg:col-span-8 space-y-6">
+
+          {/* Section 3: Annual Forecast */}
+          <div className="bg-white rounded-xl shadow-lg border border-indigo-100 overflow-hidden">
+            <div className="p-6 border-b border-slate-100">
+              <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+                <div>
+                  <h2 className="text-lg font-bold text-slate-800 flex items-center gap-2">
+                    <Calculator className="w-5 h-5 text-indigo-600" />
+                    年間来客数予測
+                  </h2>
+                </div>
+                <div className="bg-indigo-600 text-white px-6 py-3 rounded-lg shadow-md text-center">
+                  <div className="text-xs opacity-80 uppercase tracking-wider">Total Visitors</div>
+                  <div className="text-3xl font-bold font-mono tracking-tight">
+                    {annualVisitors.toLocaleString()} <span className="text-sm font-normal">人</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+            
+            <div className="p-6">
+              <div className="h-64 w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={monthlyData} margin={{ top: 10, right: 10, left: 0, bottom: 0 }}>
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} />
+                    <XAxis dataKey="monthName" tick={{fontSize: 12}} />
+                    <YAxis tick={{fontSize: 12}} />
+                    <RechartsTooltip 
+                      formatter={(value) => [`${value.toLocaleString()}人`, '来客数']}
+                      contentStyle={{ borderRadius: '8px', border: 'none', boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.1)' }}
+                    />
+                    <Bar dataKey="visitors" radius={[4, 4, 0, 0]}>
+                      {monthlyData.map((entry, index) => (
+                        <Cell key={`cell-${index}`} fill={index === 7 ? '#4f46e5' : '#94a3b8'} />
+                      ))}
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+          </div>
+
+          {/* Section 4: Daily Detail */}
+          <div className="bg-white rounded-xl shadow-sm border border-slate-200 flex flex-col h-[600px]">
+            <div className="p-4 border-b border-slate-100 bg-slate-50 flex flex-wrap items-center justify-between gap-4">
+              <h2 className="text-md font-bold text-slate-800 flex items-center gap-2">
+                <Calendar className="w-5 h-5 text-indigo-600" />
+                日別客数シミュレーション
+              </h2>
+              <div className="flex items-center gap-2 bg-white p-1 rounded-md border border-slate-200">
+                <input 
+                  type="date" 
+                  value={dateRange.start}
+                  onChange={(e) => setDateRange({...dateRange, start: e.target.value})}
+                  className="text-sm border-none focus:ring-0 text-slate-600"
+                />
+                <span className="text-slate-400">→</span>
+                <input 
+                  type="date" 
+                  value={dateRange.end}
+                  onChange={(e) => setDateRange({...dateRange, end: e.target.value})}
+                  className="text-sm border-none focus:ring-0 text-slate-600"
+                />
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-auto p-0">
+              {dailyForecast.length === 0 ? (
+                <div className="h-full flex flex-col items-center justify-center text-slate-400">
+                  <Info className="w-8 h-8 mb-2 opacity-50" />
+                  <p>期間を指定してください</p>
+                </div>
+              ) : (
+                <table className="w-full text-sm text-left">
+                  <thead className="bg-slate-50 sticky top-0 z-10 text-xs font-semibold text-slate-500 uppercase tracking-wider">
+                    <tr>
+                      <th className="px-4 py-3 border-b border-slate-200">日付</th>
+                      <th className="px-4 py-3 border-b border-slate-200">曜日</th>
+                      <th className="px-4 py-3 border-b border-slate-200 w-24">調整(%)</th>
+                      <th className="px-4 py-3 border-b border-slate-200 text-right">予測客数</th>
+                      <th className="px-4 py-3 border-b border-slate-200 w-1/3">グラフ</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {dailyForecast.map((item, index) => (
+                      <tr key={index} className="hover:bg-indigo-50/30 transition-colors">
+                        <td className="px-4 py-3 font-mono text-slate-600">{item.date}</td>
+                        <td className="px-4 py-3">
+                          <span className={`px-2 py-1 rounded text-xs font-medium 
+                            ${item.type === '日曜' ? 'bg-rose-100 text-rose-700' : 
+                              item.type === '土曜' ? 'bg-blue-100 text-blue-700' : 
+                              'bg-slate-100 text-slate-600'}`}>
+                            {item.type}
+                          </span>
+                        </td>
+                        {/* 変更点: 調整入力欄 */}
+                        <td className="px-4 py-3">
+                          <div className="flex items-center">
+                             <input 
+                               type="number"
+                               value={item.adjustment}
+                               onChange={(e) => handleDailyAdjustmentChange(item.date, e.target.value)}
+                               className={`w-16 text-right text-xs py-1 px-1 rounded border border-slate-200 focus:ring-indigo-500 focus:border-indigo-500
+                                 ${item.adjustment !== 100 ? 'bg-yellow-50 font-bold text-yellow-700 border-yellow-300' : ''}
+                               `}
+                             />
+                             <span className="ml-1 text-slate-400 text-xs">%</span>
+                          </div>
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          <div className="flex flex-col items-end">
+                            <span className={`font-bold ${item.adjustment !== 100 ? 'text-indigo-700' : 'text-slate-700'}`}>
+                              {item.visitors} <span className="text-xs font-normal text-slate-400">人</span>
+                            </span>
+                            {/* 調整が入っている場合のみ元の値を小さく表示 */}
+                            {item.adjustment !== 100 && (
+                              <span className="text-[10px] text-slate-400 line-through">
+                                (元:{item.rawVisitors})
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3">
+                          <div className="h-2 bg-slate-100 rounded-full overflow-hidden w-full max-w-[140px]">
+                            <div 
+                              className={`h-full rounded-full ${item.type === '日曜' || item.type === '土曜' ? 'bg-indigo-500' : 'bg-slate-400'}`}
+                              style={{ width: `${Math.min((item.visitors / (annualVisitors / 365 * 3)) * 100, 100)}%` }}
+                            ></div>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+            
+            <div className="p-3 border-t border-slate-100 bg-slate-50 text-xs text-slate-400 text-center">
+              ※日別データは月平均に対し、曜日係数（土日増）とランダム係数（天候等を想定）に、「調整(%)」を掛け合わせて算出しています。
+            </div>
+          </div>
+
+        </div>
+      </main>
+    </div>
+  );
+}
